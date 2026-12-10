@@ -3597,6 +3597,7 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
   const publicShopUrl = shopSlug ? `${SHOP_PUBLIC_URL}/shop/${shopSlug}` : SHOP_PUBLIC_URL;
   const isMobile = useWindowWidth() < 768;
   const galleryInputRef = useRef(null);
+  const heroImageInputRef = useRef(null);
   const [mobileServiceEnabled, setMobileServiceEnabled] = useState(false);
   const [mobileServiceRadius, setMobileServiceRadius] = useState(25);
   const [mobileServiceFee, setMobileServiceFee] = useState(50);
@@ -3605,6 +3606,11 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
   const [savingMobileService, setSavingMobileService] = useState(false);
   const [heroVideoUrl, setHeroVideoUrl] = useState("");
   const [savingHeroVideo, setSavingHeroVideo] = useState(false);
+  const [heroMediaType, setHeroMediaType] = useState("video");
+  const [heroImageUrl, setHeroImageUrl] = useState("");
+  const [uploadingHeroImage, setUploadingHeroImage] = useState(false);
+  const [savingHeroMediaType, setSavingHeroMediaType] = useState(false);
+  const [heroImageStorageMissing, setHeroImageStorageMissing] = useState(false);
   const [galleryImages, setGalleryImages] = useState([]);
   const [savingGallery, setSavingGallery] = useState(false);
   const [galleryStorageMissing, setGalleryStorageMissing] = useState(false);
@@ -3623,7 +3629,7 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
     (async () => {
       const { data, error } = await supabase
         .from("shops")
-        .select("mobile_service_enabled, mobile_service_radius, mobile_service_fee, mobile_service_hours_start, mobile_service_hours_end, hero_video_url, gallery_images, storefront_sections, google_review_url, deposit_amount, storefront_theme")
+        .select("mobile_service_enabled, mobile_service_radius, mobile_service_fee, mobile_service_hours_start, mobile_service_hours_end, hero_video_url, hero_image_url, hero_media_type, gallery_images, storefront_sections, google_review_url, deposit_amount, storefront_theme")
         .eq("id", shopId)
         .maybeSingle();
       if (cancelled) return;
@@ -3638,6 +3644,8 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
       setMobileServiceHoursStart(data.mobile_service_hours_start || "8:00 AM");
       setMobileServiceHoursEnd(data.mobile_service_hours_end || "6:00 PM");
       setHeroVideoUrl(data.hero_video_url || "");
+      setHeroImageUrl(data.hero_image_url || "");
+      setHeroMediaType(data.hero_media_type === "image" ? "image" : "video");
       setGalleryImages(Array.isArray(data.gallery_images) ? data.gallery_images : []);
       if (data.storefront_sections && typeof data.storefront_sections === "object") {
         setStorefrontSections(prev => ({ ...prev, ...data.storefront_sections }));
@@ -3725,17 +3733,87 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
   const saveHeroVideo = async () => {
     if (!shopId) return;
     setSavingHeroVideo(true);
+    const trimmed = heroVideoUrl.trim();
     const { error } = await supabase
       .from("shops")
-      .update({ hero_video_url: heroVideoUrl.trim() || null })
+      .update({ hero_video_url: trimmed || null, hero_media_type: trimmed ? "video" : heroMediaType })
       .eq("id", shopId);
     setSavingHeroVideo(false);
     if (error) {
       showToast(error.message || "Unable to save hero video URL.");
       return;
     }
-    setHeroVideoUrl(heroVideoUrl.trim());
+    setHeroVideoUrl(trimmed);
+    if (trimmed) setHeroMediaType("video");
     showToast("Hero video URL saved.");
+  };
+
+  const showHeroImageBucketInstructions = () => {
+    setHeroImageStorageMissing(true);
+    showToast("Create the shop-gallery storage bucket in Supabase, then try again.");
+  };
+
+  // Reuses the shop-gallery bucket (same RLS policies as the photo
+  // gallery — any path starting with the shop's own id is allowed) rather
+  // than a separate bucket just for one hero image.
+  const handleHeroImageUpload = async (event) => {
+    const file = (event.target.files || [])[0];
+    event.target.value = "";
+    if (!shopId || !file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      showToast("Only JPG, PNG, and WebP images are supported.");
+      return;
+    }
+    setUploadingHeroImage(true);
+    setHeroImageStorageMissing(false);
+    const path = `${shopId}/hero-${file.name}`;
+    const { error: uploadError } = await supabase.storage
+      .from("shop-gallery")
+      .upload(path, file, { upsert: true, contentType: file.type });
+    if (uploadError) {
+      setUploadingHeroImage(false);
+      if (/bucket/i.test(uploadError.message || "")) showHeroImageBucketInstructions();
+      else showToast(uploadError.message || "Unable to upload hero image.");
+      return;
+    }
+    const { data } = supabase.storage.from("shop-gallery").getPublicUrl(path);
+    const publicUrl = data?.publicUrl;
+    if (!publicUrl) {
+      setUploadingHeroImage(false);
+      showToast("Upload succeeded but no public URL was returned.");
+      return;
+    }
+    const { error } = await supabase
+      .from("shops")
+      .update({ hero_image_url: publicUrl, hero_media_type: "image" })
+      .eq("id", shopId);
+    setUploadingHeroImage(false);
+    if (error) {
+      showToast(error.message || "Unable to save hero image.");
+      return;
+    }
+    setHeroImageUrl(publicUrl);
+    setHeroMediaType("image");
+    showToast("Hero image uploaded.");
+  };
+
+  // Lets an owner switch back and forth between an already-uploaded image
+  // and an already-set video without re-entering either — mirrors the
+  // instant-save pattern used by the storefront theme picker below.
+  const saveHeroMediaType = async (nextType) => {
+    if (!shopId || nextType === heroMediaType) return;
+    setSavingHeroMediaType(true);
+    const { error } = await supabase
+      .from("shops")
+      .update({ hero_media_type: nextType })
+      .eq("id", shopId);
+    setSavingHeroMediaType(false);
+    if (error) {
+      showToast(error.message || "Unable to switch hero background.");
+      return;
+    }
+    setHeroMediaType(nextType);
+    showToast(`Hero background set to ${nextType === "image" ? "image" : "video"}.`);
   };
 
   const persistGalleryImages = async (images) => {
@@ -3882,7 +3960,47 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
         <button onClick={() => showToast("Settings saved!")} style={S.btn("primary")}>Save Changes</button>
       </div>
       <div style={S.card}>
-        <div style={{ fontWeight: 700, marginBottom: 16 }}>Hero Video</div>
+        <div style={{ fontWeight: 700, marginBottom: 16 }}>Hero Background</div>
+        <div style={{ fontSize: 13, color: COLORS.gray500, marginBottom: 14 }}>Choose what plays behind your storefront's headline — an uploaded photo, or a video.</div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+          {[["image", "Image"], ["video", "Video"]].map(([type, label]) => (
+            <button
+              key={type}
+              onClick={() => saveHeroMediaType(type)}
+              disabled={savingHeroMediaType || (type === "image" && !heroImageUrl) || (type === "video" && !heroVideoUrl.trim())}
+              style={{
+                flex: 1, padding: "9px 14px", borderRadius: 8, cursor: "pointer", fontWeight: 700, fontSize: 13,
+                border: `1px solid ${heroMediaType === type ? COLORS.blue : COLORS.gray300}`,
+                background: heroMediaType === type ? COLORS.blue : "#fff",
+                color: heroMediaType === type ? "#fff" : COLORS.gray600,
+              }}
+            >
+              {label}{heroMediaType === type ? " ✓" : ""}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ fontSize: 12, fontWeight: 700, color: COLORS.gray500, textTransform: "uppercase", letterSpacing: 0.04, marginBottom: 10 }}>Image</div>
+        {heroImageStorageMissing && (
+          <div style={{ background: "#FEF2F2", border: `1px solid ${COLORS.red}`, color: "#991B1B", borderRadius: 10, padding: 12, fontSize: 13, lineHeight: 1.5, marginBottom: 12 }}>
+            Supabase Storage bucket missing. In Supabase, go to Storage, create a public bucket named <strong>shop-gallery</strong>, then allow uploads for authenticated shop users.
+          </div>
+        )}
+        {heroImageUrl && (
+          <img src={heroImageUrl} alt="Hero preview" style={{ width: "100%", marginBottom: 12, borderRadius: 10, maxHeight: 160, objectFit: "cover", display: "block" }} />
+        )}
+        <input
+          ref={heroImageInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+          onChange={handleHeroImageUpload}
+          style={{ display: "none" }}
+        />
+        <button onClick={() => heroImageInputRef.current?.click()} disabled={uploadingHeroImage} style={{ ...S.btn("secondary"), marginBottom: 20 }}>
+          {uploadingHeroImage ? "Uploading…" : heroImageUrl ? "Replace Image" : "Upload Image"}
+        </button>
+
+        <div style={{ fontSize: 12, fontWeight: 700, color: COLORS.gray500, textTransform: "uppercase", letterSpacing: 0.04, marginBottom: 10 }}>Video</div>
         <div style={{ marginBottom: 10 }}>
           <label style={S.label}>Hero Video URL</label>
           <input
@@ -3965,7 +4083,7 @@ function ShopSettings({ shopId, shopSlug, showToast }) {
         <div style={{ fontWeight: 700, marginBottom: 16 }}>Storefront Sections</div>
         <div style={{ fontSize: 13, color: COLORS.gray500, marginBottom: 16 }}>Choose which sections appear on your public storefront.</div>
         <div style={{ display: "grid", gap: 12, marginBottom: 20 }}>
-          {[["hero_video", "Hero Video Background"], ["announcement", "Announcement Bar"], ["trust_badges", "Trust Badges"], ["size_finder", "Tire Size Finder Button"], ["services", "Services Section"], ["gallery", "Photo Gallery"], ["maps", "Google Maps"], ["reviews", "Customer Reviews"]].map(([key, label]) => (
+          {[["hero_video", "Hero Background (photo/video)"], ["announcement", "Announcement Bar"], ["trust_badges", "Trust Badges"], ["size_finder", "Tire Size Finder Button"], ["services", "Services Section"], ["gallery", "Photo Gallery"], ["maps", "Google Maps"], ["reviews", "Customer Reviews"]].map(([key, label]) => (
             <div key={key} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 0" }}>
               <input
                 type="checkbox"
@@ -4285,6 +4403,8 @@ function Storefront({ nav, initialTireSlug, shopSlug = PUBLIC_STOREFRONT_SLUG })
     mobile_service_hours_start: "8:00 AM",
     mobile_service_hours_end: "6:00 PM",
     hero_video_url: "",
+    hero_image_url: "",
+    hero_media_type: "video",
     storefront_sections: {},
     deposit_amount: 50,
     plan: null,
@@ -4328,7 +4448,7 @@ function Storefront({ nav, initialTireSlug, shopSlug = PUBLIC_STOREFRONT_SLUG })
     let cancelled = false;
     supabase
       .from("shops")
-      .select("id, name, email, phone, plan, mobile_service_enabled, mobile_service_radius, mobile_service_fee, mobile_service_hours_start, mobile_service_hours_end, hero_video_url, storefront_sections, deposit_amount, storefront_theme")
+      .select("id, name, email, phone, plan, mobile_service_enabled, mobile_service_radius, mobile_service_fee, mobile_service_hours_start, mobile_service_hours_end, hero_video_url, hero_image_url, hero_media_type, storefront_sections, deposit_amount, storefront_theme")
       .eq("slug", shopSlug)
       .maybeSingle()
       .then(({ data }) => {
@@ -4344,6 +4464,8 @@ function Storefront({ nav, initialTireSlug, shopSlug = PUBLIC_STOREFRONT_SLUG })
           mobile_service_hours_start: data.mobile_service_hours_start || "8:00 AM",
           mobile_service_hours_end: data.mobile_service_hours_end || "6:00 PM",
           hero_video_url: (data.hero_video_url || "").trim(),
+          hero_image_url: (data.hero_image_url || "").trim(),
+          hero_media_type: data.hero_media_type === "image" ? "image" : "video",
           storefront_sections: (data.storefront_sections && typeof data.storefront_sections === "object") ? data.storefront_sections : {},
           deposit_amount: data.deposit_amount ?? 50,
           plan: data.plan || null,
@@ -4506,6 +4628,10 @@ function Storefront({ nav, initialTireSlug, shopSlug = PUBLIC_STOREFRONT_SLUG })
   const heroVideoUrl = publicShopInfo.hero_video_url || defaultHeroVideoUrl;
   const heroVideoEnabled = publicShopInfo.storefront_sections?.hero_video !== false;
   const heroVideoType = heroVideoUrl.toLowerCase().endsWith(".webm") ? "video/webm" : "video/mp4";
+  // Only actually use the image if the shop both chose "image" and has one
+  // uploaded — otherwise fall back to the video (which itself falls back to
+  // the default stock clip), so a shop mid-switch never shows a blank hero.
+  const heroIsImage = publicShopInfo.hero_media_type === "image" && !!publicShopInfo.hero_image_url;
   const selectedTireUrl = selectedTire ? `${window.location.origin}${tirePagePath(selectedTire, shopSlug)}` : `${window.location.origin}/shop/${shopSlug}`;
 
   useEffect(() => {
@@ -4934,14 +5060,18 @@ function Storefront({ nav, initialTireSlug, shopSlug = PUBLIC_STOREFRONT_SLUG })
           {activePromotion.promo_code ? <span style={{ fontWeight: 700 }}>Use code {activePromotion.promo_code} for {activePromotion.discount_type === "percentage" ? `${activePromotion.discount_value}% off` : `$${activePromotion.discount_value} off`}</span> : null}
         </div>
       )}
-      {/* Hero with Video Background */}
+      {/* Hero with Photo or Video Background */}
       <div style={{ background: theme.heroBg, padding: "80px 40px", textAlign: "center", position: "relative", overflow: "hidden" }}>
         {heroVideoEnabled && (
-          <video autoPlay loop muted playsInline style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.3 }}>
-            <source src={heroVideoUrl} type={heroVideoType} />
-          </video>
+          heroIsImage ? (
+            <img src={publicShopInfo.hero_image_url} alt="" style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.4 }} />
+          ) : (
+            <video autoPlay loop muted playsInline style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.3 }}>
+              <source src={heroVideoUrl} type={heroVideoType} />
+            </video>
+          )
         )}
-        <div style={{ position: "absolute", inset: 0, background: "rgba(10,22,40,0.7)" }} />
+        <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.55)" }} />
         <div style={{ position: "relative", zIndex: 1 }}>
           <h1 style={{ fontSize: 44, fontWeight: 800, color: "#fff", margin: "0 auto 16px", maxWidth: 700, lineHeight: 1.2 }}>{storefront.hero}</h1>
           <p style={{ fontSize: 18, color: "rgba(255,255,255,0.65)", maxWidth: 540, margin: "0 auto 32px", lineHeight: 1.6 }}>{storefront.heroSub}</p>
